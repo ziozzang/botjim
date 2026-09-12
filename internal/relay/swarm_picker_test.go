@@ -8,7 +8,7 @@ func TestPickerRarestFirst(t *testing.T) {
 	pk := newPicker(tasks, 0)
 	// chunk 1 is rarest (held by nobody), chunk 0 by 3 peers, chunk 2 by 1
 	rarity := map[rarityKey]int{{0, 0}: 3, {0, 1}: 0, {0, 2}: 1}
-	got, ok, _ := pk.pick(rarity, nil)
+	got, ok, _ := pk.pick(rarity, nil, nil)
 	if !ok || got.chunk != 1 {
 		t.Fatalf("expected rarest chunk 1, got %+v ok=%v", got, ok)
 	}
@@ -19,16 +19,16 @@ func TestPickerRarestFirst(t *testing.T) {
 func TestPickerEndgameAndRetry(t *testing.T) {
 	pk := newPicker([]chunkTask{{0, 0}, {0, 1}}, 0)
 	r := map[rarityKey]int{}
-	a, ok, _ := pk.pick(r, nil)
+	a, ok, _ := pk.pick(r, nil, nil)
 	if !ok {
 		t.Fatal("pick 1 failed")
 	}
-	b, ok, _ := pk.pick(r, nil)
+	b, ok, _ := pk.pick(r, nil, nil)
 	if !ok {
 		t.Fatal("pick 2 failed")
 	}
 	// both in flight, pending empty → endgame duplicates one of them
-	c, ok, endgame := pk.pick(r, nil)
+	c, ok, endgame := pk.pick(r, nil, nil)
 	if !ok || !endgame {
 		t.Fatalf("expected endgame duplicate, ok=%v endgame=%v", ok, endgame)
 	}
@@ -49,7 +49,7 @@ func TestPickerEndgameAndRetry(t *testing.T) {
 			t.Fatalf("fatal too early at attempt %d", i)
 		}
 		// after a non-fatal fail, b returns to pending
-		bb, ok, _ := pk.pick(r, nil)
+		bb, ok, _ := pk.pick(r, nil, nil)
 		if !ok || bb != b {
 			t.Fatalf("retried chunk not re-picked: %+v ok=%v", bb, ok)
 		}
@@ -63,7 +63,7 @@ func TestPickerEndgameAndRetry(t *testing.T) {
 func TestPickerAllDone(t *testing.T) {
 	pk := newPicker([]chunkTask{{0, 0}}, 0)
 	r := map[rarityKey]int{}
-	tk, ok, _ := pk.pick(r, nil)
+	tk, ok, _ := pk.pick(r, nil, nil)
 	if !ok {
 		t.Fatal("pick failed")
 	}
@@ -71,7 +71,7 @@ func TestPickerAllDone(t *testing.T) {
 	if !pk.allDone() {
 		t.Fatal("should be all done")
 	}
-	if _, ok, _ := pk.pick(r, nil); ok {
+	if _, ok, _ := pk.pick(r, nil, nil); ok {
 		t.Fatal("pick should return false when all done")
 	}
 }
@@ -84,7 +84,7 @@ func TestPickerMeshFirst(t *testing.T) {
 	// chunk 1: a joiner has it (rarity 2, mesh 1)
 	all := map[rarityKey]int{{0, 0}: 1, {0, 1}: 2}
 	mesh := map[rarityKey]int{{0, 1}: 1}
-	got, ok, _ := pk.pick(all, mesh)
+	got, ok, _ := pk.pick(all, mesh, nil)
 	if !ok || got.chunk != 1 {
 		t.Fatalf("expected mesh-available chunk 1 first, got %+v ok=%v", got, ok)
 	}

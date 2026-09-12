@@ -63,6 +63,7 @@ type Joiner struct {
 	availTotal int                 // cached count of set bits across avail (O(1) availCount)
 	banned     map[string]bool     // peer addr → served a bad chunk
 	serveLn    net.Listener
+	selfDial   string // our own dialable addr (localIP:servePort) for HRW
 }
 
 // markAvail records that chunk ci of file rel is written and verified, so
@@ -318,7 +319,8 @@ func (j *Joiner) Run(ctx context.Context) error {
 				}
 				peers := j.peersSnapshot()
 				allR, meshR := chunkRarities(j.Spec, peers)
-				t, ok, _ := pk.pick(allR, meshR)
+				mine := j.hrwOwnedFn(peers)
+				t, ok, _ := pk.pick(allR, meshR, mine)
 				if !ok {
 					if pk.allDone() {
 						return
@@ -392,6 +394,57 @@ func (j *Joiner) Run(ctx context.Context) error {
 // and, when configured, the HTTP source, with a small backoff between
 // rounds. Fetched bytes are verified against the chunk catalog before
 // they count; a peer that fails it is banned for the session.
+// hrwOwnedFn returns a predicate: does THIS joiner own the first copy of a
+// given seed-only piece? Ownership is rendezvous/HRW hashing over the set
+// of non-seed peers (this joiner included): the peer whose hash of
+// (piece, addr) is smallest owns it. This partitions first-copy fetches
+// from the seed across joiners so the seed uploads each piece roughly once.
+// Returns nil (→ every seed-only piece is ours) when we do not know our own
+// dialable address yet or there are no other non-seed peers to share with.
+func (j *Joiner) hrwOwnedFn(peers []Peer) func(chunkTask) bool {
+	self := j.selfDialAddr()
+	if self == "" {
+		return nil
+	}
+	addrs := []string{self}
+	for _, p := range peers {
+		if !p.IsSeed && p.Addr != "" && p.Addr != self {
+			addrs = append(addrs, p.Addr)
+		}
+	}
+	if len(addrs) < 2 {
+		return nil // no one to share the seed's first-copy load with
+	}
+	return func(t chunkTask) bool {
+		var best string
+		var bestH uint64
+		for i, a := range addrs {
+			h := hrwHash(t, a)
+			if i == 0 || h < bestH {
+				best, bestH = a, h
+			}
+		}
+		return best == self
+	}
+}
+
+// hrwHash mixes a piece coordinate with a peer address into a uniform
+// 64-bit value (fnv-1a over the address, folded with splitmix64 over the
+// piece). Deterministic and identical on every joiner.
+func hrwHash(t chunkTask, addr string) uint64 {
+	const off = 1469598103934665603
+	const prime = 1099511628211
+	h := uint64(off)
+	for i := 0; i < len(addr); i++ {
+		h ^= uint64(addr[i])
+		h *= prime
+	}
+	x := h ^ (uint64(t.file)*0x9e3779b97f4a7c15 + uint64(t.chunk))
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
 // peerHasChunk reports whether p's announced catalog advertises this chunk.
 // The catalog is a per-file '/'-joined hex bitmap; a peer whose catalog we
 // cannot parse (or that omits this file) is treated as "unknown", not "no".
@@ -788,9 +841,27 @@ func (j *Joiner) catalog() string {
 	return strings.Join(parts, "/")
 }
 
-// announce registers with the tracker and returns the member list.
+// announce registers with the tracker and returns the member list. It also
+// records our own dialable address (the tracker-seen local IP + our serve
+// port) so the HRW first-copy partition can identify which pieces are ours.
 func (j *Joiner) announce(ctx context.Context, have string) []Peer {
-	return announceTo(ctx, j.TrackerAddr, j.Token, j.Spec.SpecHash(), j.ServeListenAddr(), have, false)
+	sa := j.ServeListenAddr()
+	peers, localIP := announceToLocal(ctx, j.TrackerAddr, j.Token, j.Spec.SpecHash(), sa, have, false)
+	if localIP != "" && sa != "" {
+		if _, port, err := net.SplitHostPort(sa); err == nil {
+			j.mu.Lock()
+			j.selfDial = net.JoinHostPort(localIP, port)
+			j.mu.Unlock()
+		}
+	}
+	return peers
+}
+
+// selfDialAddr returns our own dialable address for HRW ("" if unknown).
+func (j *Joiner) selfDialAddr() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.selfDial
 }
 
 // listen is the peer's serving address (joiners serve too — swarm rule).
@@ -800,6 +871,15 @@ func (j *Joiner) listen() string { return j.ServeListenAddr() }
 
 // announceTo is the tracker client shared by seed and joiner.
 func announceTo(ctx context.Context, trackerAddr, token, specHash, selfAddr, have string, seed bool) []Peer {
+	peers, _ := announceToLocal(ctx, trackerAddr, token, specHash, selfAddr, have, seed)
+	return peers
+}
+
+// announceToLocal is announceTo that also reports the local IP the tracker
+// saw (conn.LocalAddr) — the joiner combines it with its serve port to
+// learn its own dialable address, which must match what the tracker hands
+// peers, for the HRW first-copy partition to be consistent across joiners.
+func announceToLocal(ctx context.Context, trackerAddr, token, specHash, selfAddr, have string, seed bool) ([]Peer, string) {
 	host, port, err := net.SplitHostPort(trackerAddr)
 	if err != nil {
 		host, port = trackerAddr, fmt.Sprint(DefaultSwarmPort)
@@ -808,9 +888,13 @@ func announceTo(ctx context.Context, trackerAddr, token, specHash, selfAddr, hav
 	d := net.Dialer{Timeout: 10 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
-		return nil
+		return nil, ""
 	}
 	defer conn.Close()
+	localIP := ""
+	if la, ok := conn.LocalAddr().(*net.TCPAddr); ok {
+		localIP = la.IP.String()
+	}
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	if len(have) > 8192 {
 		have = have[:8192]
@@ -827,7 +911,7 @@ func announceTo(ctx context.Context, trackerAddr, token, specHash, selfAddr, hav
 	br := readLineReader(conn)
 	head, err := br()
 	if err != nil || head != "OK" && !strings.HasPrefix(head, "OK ") {
-		return nil
+		return nil, localIP
 	}
 	for {
 		line, err := br()
@@ -840,7 +924,7 @@ func announceTo(ctx context.Context, trackerAddr, token, specHash, selfAddr, hav
 		}
 		peers = append(peers, Peer{Addr: f[0], Have: f[1], IsSeed: f[2] == "1"})
 	}
-	return peers
+	return peers, localIP
 }
 
 // readLineReader returns a closure reading one line at a time.

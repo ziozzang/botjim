@@ -61,33 +61,54 @@ func (p *picker) shuffleRank(t chunkTask) uint64 {
 // mesh, rarest-among-those first) over pieces only the seed has — this is
 // what stops four joiners from each pulling the same piece off the seed.
 // The seed's uplink is then spent almost entirely on first-copy pieces.
-func (p *picker) pick(rarity, mesh map[rarityKey]int) (chunkTask, bool, bool) {
+// mine reports whether THIS joiner is the one responsible for pulling a
+// seed-only piece off the seed (rendezvous/HRW: the joiner whose hash of
+// (piece,addr) is lowest among all non-seed peers owns the first copy).
+// When it returns nil (no serving / no peers), every seed-only piece is
+// ours. This partitions the seed's first-copy work across joiners so the
+// seed uploads each piece about once, and pieces we do NOT own are left
+// for their owner to fetch and then serve to us over the mesh.
+func (p *picker) pick(rarity, mesh map[rarityKey]int, mine func(chunkTask) bool) (chunkTask, bool, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.done) >= p.total {
 		return chunkTask{}, false, false
 	}
 	if len(p.pending) > 0 {
-		// two-tier: prefer pieces available in the mesh (a non-seed peer
-		// has it), rarest first; fall back to seed-only pieces, rarest
-		// first. bestTier 0 = mesh-available, 1 = seed-only.
-		best, bestR, bestTier, bestRank, has := chunkTask{}, 0, 2, uint64(0), false
+		// three tiers, best first:
+		//   0 = a non-seed peer already has it → fetch from the mesh
+		//   1 = seed-only AND this joiner owns the first copy (HRW) → seed
+		//   2 = seed-only owned by ANOTHER joiner → wait for the mesh
+		// within a tier: rarest first, then per-joiner shuffle rank.
+		best, bestR, bestTier, bestRank, has := chunkTask{}, 0, 3, uint64(0), false
+		anyPickable := false
 		for t := range p.pending {
 			k := rarityKey{t.file, t.chunk}
-			tier := 1
-			if mesh[k] > 0 {
+			tier := 2
+			switch {
+			case mesh[k] > 0:
 				tier = 0
+			case mine == nil || mine(t):
+				tier = 1
+			}
+			if tier < 2 {
+				anyPickable = true
 			}
 			r := rarity[k]
 			rank := p.shuffleRank(t)
-			// order: mesh-available first, then rarest, then the
-			// per-joiner shuffle rank (so ties spread across joiners)
 			better := !has || tier < bestTier ||
 				(tier == bestTier && r < bestR) ||
 				(tier == bestTier && r == bestR && rank < bestRank)
 			if better {
 				best, bestR, bestTier, bestRank, has = t, r, tier, rank, true
 			}
+		}
+		// If the only pending pieces are tier-2 (owned by other joiners,
+		// not yet on the mesh), do NOT fetch them from the seed yet — wait
+		// for their owner to serve them. The caller re-polls; the tail is
+		// covered by endgame + the general retry path so nothing stalls.
+		if !anyPickable {
+			return chunkTask{}, false, false
 		}
 		delete(p.pending, best)
 		p.inflight[best]++
