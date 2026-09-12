@@ -17,9 +17,10 @@ type picker struct {
 	fails    map[chunkTask]int      // consecutive full-fetch failures
 	total    int
 	maxFails int
+	seed     uint64 // per-joiner shuffle seed (spreads first pieces)
 }
 
-func newPicker(tasks []chunkTask) *picker {
+func newPicker(tasks []chunkTask, shuffleSeed uint64) *picker {
 	p := &picker{
 		pending:  make(map[chunkTask]struct{}, len(tasks)),
 		inflight: map[chunkTask]int{},
@@ -27,6 +28,7 @@ func newPicker(tasks []chunkTask) *picker {
 		fails:    map[chunkTask]int{},
 		total:    len(tasks),
 		maxFails: 6, // a chunk unavailable from every source this many rounds → fatal
+		seed:     shuffleSeed,
 	}
 	for _, t := range tasks {
 		p.pending[t] = struct{}{}
@@ -34,37 +36,94 @@ func newPicker(tasks []chunkTask) *picker {
 	return p
 }
 
+// shuffleRank gives each (joiner, chunk) a pseudo-random order that DIFFERS
+// per joiner (via the joiner's shuffle seed). When two candidate pieces tie
+// on tier+rarity — the common case at the start, when only the seed holds
+// everything — the lower rank wins, so different joiners pull DIFFERENT
+// first pieces off the seed instead of all racing for the same one. Those
+// distinct pieces then become mesh-available for each other almost
+// immediately. splitmix64 finalizer over (file,chunk) mixed with the seed.
+func (p *picker) shuffleRank(t chunkTask) uint64 {
+	x := uint64(t.file)*0x9e3779b97f4a7c15 + uint64(t.chunk)
+	x ^= p.seed
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
 // pick returns the next chunk to fetch. It prefers the rarest pending
 // chunk (using the current peer availability); when nothing is pending but
 // pieces are still in flight it returns one of those to DUPLICATE across
 // another peer (endgame). ok=false means every chunk is done.
-func (p *picker) pick(rarity map[rarityKey]int) (chunkTask, bool, bool) {
+//
+// mesh holds, per (file,chunk), how many NON-SEED peers advertise it.
+// Pieces a fellow joiner already has are preferred (fetch them from the
+// mesh, rarest-among-those first) over pieces only the seed has — this is
+// what stops four joiners from each pulling the same piece off the seed.
+// The seed's uplink is then spent almost entirely on first-copy pieces.
+func (p *picker) pick(rarity, mesh map[rarityKey]int) (chunkTask, bool, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.done) >= p.total {
 		return chunkTask{}, false, false
 	}
 	if len(p.pending) > 0 {
-		// rarest pending chunk (fewest peers hold it)
-		best, bestR, has := chunkTask{}, int(^uint(0)>>1), false
+		// two-tier: prefer pieces available in the mesh (a non-seed peer
+		// has it), rarest first; fall back to seed-only pieces, rarest
+		// first. bestTier 0 = mesh-available, 1 = seed-only.
+		best, bestR, bestTier, bestRank, has := chunkTask{}, 0, 2, uint64(0), false
 		for t := range p.pending {
-			r := rarity[rarityKey{t.file, t.chunk}]
-			if !has || r < bestR {
-				best, bestR, has = t, r, true
+			k := rarityKey{t.file, t.chunk}
+			tier := 1
+			if mesh[k] > 0 {
+				tier = 0
+			}
+			r := rarity[k]
+			rank := p.shuffleRank(t)
+			// order: mesh-available first, then rarest, then the
+			// per-joiner shuffle rank (so ties spread across joiners)
+			better := !has || tier < bestTier ||
+				(tier == bestTier && r < bestR) ||
+				(tier == bestTier && r == bestR && rank < bestRank)
+			if better {
+				best, bestR, bestTier, bestRank, has = t, r, tier, rank, true
 			}
 		}
 		delete(p.pending, best)
 		p.inflight[best]++
 		return best, true, false
 	}
-	// endgame: nothing pending, but some pieces are still being fetched by
-	// (possibly slow) workers — hand one to a free worker to race it
-	for t := range p.inflight {
-		p.inflight[t]++
-		return t, true, true // endgame=true
+	// endgame: nothing pending, but pieces are still in flight. Duplicate an
+	// outstanding piece so a slow peer cannot stall the tail — but ONLY near
+	// the very end and with a hard cap on concurrent fetchers per piece.
+	// Without these guards, on a slow link the workers empty `pending`
+	// almost instantly (pick is local, fetch is network-bound) and then
+	// spend the whole download re-fetching in-flight pieces — the seed sees
+	// each piece requested many times over (measured 4.3x redundancy).
+	remaining := p.total - len(p.done)
+	if remaining <= endgameThreshold {
+		for t := range p.inflight {
+			if _, isDone := p.done[t]; isDone {
+				continue // already have it — never re-fetch a finished piece
+			}
+			if p.inflight[t] < endgameDupCap {
+				p.inflight[t]++
+				return t, true, true // endgame=true
+			}
+		}
 	}
+	// otherwise: nothing to hand out right now (all remaining pieces are in
+	// flight and endgame does not apply) — the worker waits and re-polls.
 	return chunkTask{}, false, false
 }
+
+const (
+	// endgameThreshold: only duplicate in-flight pieces once the download is
+	// this close to done (the tail, where a single slow peer would stall it).
+	endgameThreshold = 8
+	// endgameDupCap: at most this many workers fetch the same piece at once.
+	endgameDupCap = 2
+)
 
 // complete marks a piece written+verified. Returns true if this is the
 // first completion (the caller should write it; a duplicate that arrives

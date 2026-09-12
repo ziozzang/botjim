@@ -2,7 +2,9 @@ package relay
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -52,14 +54,15 @@ type Joiner struct {
 	// Without it the joiner exits when done (one-shot pull).
 	Stay bool
 
-	mu       sync.Mutex
-	rr       atomic.Int64        // round-robin cursor for peer rotation
-	curPeers []Peer              // live member list, refreshed by re-announce
-	parts    map[string]*os.File // rel path → part fd (lazy init)
-	verified map[string]bool     // rel path → passed whole-file SHA
-	avail    map[string][]bool   // rel path → per-chunk verified-and-serveable
-	banned   map[string]bool     // peer addr → served a bad chunk
-	serveLn  net.Listener
+	mu         sync.Mutex
+	rr         atomic.Int64        // round-robin cursor for peer rotation
+	curPeers   []Peer              // live member list, refreshed by re-announce
+	parts      map[string]*os.File // rel path → part fd (lazy init)
+	verified   map[string]bool     // rel path → passed whole-file SHA
+	avail      map[string][]bool   // rel path → per-chunk verified-and-serveable
+	availTotal int                 // cached count of set bits across avail (O(1) availCount)
+	banned     map[string]bool     // peer addr → served a bad chunk
+	serveLn    net.Listener
 }
 
 // markAvail records that chunk ci of file rel is written and verified, so
@@ -76,8 +79,9 @@ func (j *Joiner) markAvail(rel string, ci int64, count int64) {
 		bm = nb
 		j.avail[rel] = bm
 	}
-	if ci >= 0 && ci < count {
+	if ci >= 0 && ci < count && !bm[ci] {
 		bm[ci] = true
+		j.availTotal++
 	}
 	j.mu.Unlock()
 }
@@ -141,22 +145,12 @@ func (j *Joiner) peersSnapshot() []Peer {
 	return out
 }
 
-// reannounceLoop refreshes the joiner's tracker TTL every announceEvery
-// and merges any newly-joined peers into the live set, so a multi-minute
-// download neither expires from its room nor stays blind to later peers.
-// availCount totals serveable chunks across all files (progress signal).
+// availCount totals serveable chunks across all files (progress signal),
+// maintained incrementally by markAvail so it stays O(1).
 func (j *Joiner) availCount() int {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	n := 0
-	for _, bm := range j.avail {
-		for _, b := range bm {
-			if b {
-				n++
-			}
-		}
-	}
-	return n
+	return j.availTotal
 }
 
 // reannounceLoop refreshes the tracker TTL and — crucially for a live mesh
@@ -166,8 +160,8 @@ func (j *Joiner) availCount() int {
 // most once per minReannounce), and unconditionally every announceEvery to
 // keep the room TTL fresh and pick up newly-joined peers.
 func (j *Joiner) reannounceLoop(ctx context.Context) {
-	const minReannounce = 1 * time.Second
-	tick := time.NewTicker(500 * time.Millisecond)
+	const minReannounce = 150 * time.Millisecond
+	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	lastCount := -1
 	lastAnnounce := time.Now()
@@ -300,7 +294,11 @@ func (j *Joiner) Run(ctx context.Context) error {
 
 	// live piece-picker: rarest-first re-prioritized from the current peer
 	// set, endgame duplication of the tail, per-chunk retry
-	pk := newPicker(tasks)
+	// a random per-joiner shuffle seed so different joiners pull different
+	// first pieces off the seed (see picker.shuffleRank)
+	var seedBuf [8]byte
+	_, _ = rand.Read(seedBuf[:])
+	pk := newPicker(tasks, binary.LittleEndian.Uint64(seedBuf[:]))
 	fctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -319,7 +317,8 @@ func (j *Joiner) Run(ctx context.Context) error {
 					return
 				}
 				peers := j.peersSnapshot()
-				t, ok, _ := pk.pick(chunkRarity(j.Spec, peers))
+				allR, meshR := chunkRarities(j.Spec, peers)
+				t, ok, _ := pk.pick(allR, meshR)
 				if !ok {
 					if pk.allDone() {
 						return
@@ -393,16 +392,72 @@ func (j *Joiner) Run(ctx context.Context) error {
 // and, when configured, the HTTP source, with a small backoff between
 // rounds. Fetched bytes are verified against the chunk catalog before
 // they count; a peer that fails it is banned for the session.
+// peerHasChunk reports whether p's announced catalog advertises this chunk.
+// The catalog is a per-file '/'-joined hex bitmap; a peer whose catalog we
+// cannot parse (or that omits this file) is treated as "unknown", not "no".
+func peerHasChunk(p Peer, fileIdx, chunkIdx int64) (has, known bool) {
+	perFile := strings.Split(p.Have, "/")
+	if fileIdx < 0 || int(fileIdx) >= len(perFile) || perFile[fileIdx] == "" {
+		return false, false
+	}
+	bm, err := catalogDecode(perFile[fileIdx])
+	if err != nil {
+		return false, false
+	}
+	byteIdx := chunkIdx / 8
+	if byteIdx < 0 || byteIdx >= int64(len(bm)) {
+		return false, true // parsed, but the bit is outside → definitively absent
+	}
+	return bm[byteIdx]&(1<<(uint(chunkIdx)%8)) != 0, true
+}
+
+// orderPeersForChunk ranks peers for fetching one chunk: non-seed holders
+// first (spend mesh bandwidth), then seed holders, then peers whose catalog
+// is unknown/stale (fallback). rot rotates the start within each group.
+func orderPeersForChunk(peers []Peer, fileIdx, chunkIdx int64, rot int) []Peer {
+	var meshHas, seedHas, unknown []Peer
+	for _, p := range peers {
+		has, known := peerHasChunk(p, fileIdx, chunkIdx)
+		switch {
+		case has && !p.IsSeed:
+			meshHas = append(meshHas, p)
+		case has && p.IsSeed:
+			seedHas = append(seedHas, p)
+		case !known:
+			unknown = append(unknown, p)
+			// known-and-absent peers are dropped: no point asking them
+		}
+	}
+	out := make([]Peer, 0, len(peers))
+	for _, g := range [][]Peer{meshHas, seedHas, unknown} {
+		n := len(g)
+		if n == 0 {
+			continue
+		}
+		r := ((rot % n) + n) % n
+		for i := 0; i < n; i++ {
+			out = append(out, g[(r+i)%n])
+		}
+	}
+	return out
+}
+
 func (j *Joiner) fetchWithRetry(ctx context.Context, peers []Peer, f SwarmFile, fileIdx, chunkIdx int64) ([]byte, error) {
 	grid := chunking.Grid{Size: f.Size, ChunkSize: chunking.ChunkSizeFor(f.Size)}
 	var lastErr error
-	// rotate the starting peer per call: load spreads across the mesh
-	// instead of hammering whichever address sorts first, and every peer
-	// gets exercised (a lying peer is caught within a few chunks)
-	start := int(j.rr.Add(1))
+	// Order candidates by the announced catalog so we do not stampede the
+	// seed for pieces other joiners already hold: try non-seed peers that
+	// advertise this chunk FIRST (mesh bandwidth), then seeds that hold it,
+	// then anyone whose catalog is unknown/stale (fallback — the seed's
+	// all-ones catalog lands here on the first round before it is parsed).
+	// This is what turns a seed-only swarm into a real mesh: the seed's
+	// uplink is spent only on pieces nobody else has yet.
+	// rr rotates the start WITHIN each priority group so load spreads and
+	// a lying peer is exercised early, without breaking the group ordering
+	ordered := orderPeersForChunk(peers, fileIdx, chunkIdx, int(j.rr.Add(1)))
 	for round := 0; round < 3; round++ {
-		for k := 0; k < len(peers); k++ {
-			p := peers[(start+k)%len(peers)]
+		for k := 0; k < len(ordered); k++ {
+			p := ordered[k]
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -658,7 +713,16 @@ type rarityKey struct{ f, c int64 }
 // chunkRarity counts, per (file,chunk), how many peers advertise it — the
 // piece-picker fetches the scarcest first so rare pieces propagate widest.
 func chunkRarity(spec *SwarmSpec, peers []Peer) map[rarityKey]int {
-	rarity := map[rarityKey]int{}
+	r, _ := chunkRarities(spec, peers)
+	return r
+}
+
+// chunkRarities returns two maps: overall availability (all peers) and
+// mesh availability (non-seed peers only). The mesh map lets the picker
+// prefer pieces a fellow joiner already holds, sparing the seed's uplink.
+func chunkRarities(spec *SwarmSpec, peers []Peer) (all, mesh map[rarityKey]int) {
+	all = map[rarityKey]int{}
+	mesh = map[rarityKey]int{}
 	for _, p := range peers {
 		perFile := strings.Split(p.Have, "/")
 		for fi := range spec.Files {
@@ -671,12 +735,16 @@ func chunkRarity(spec *SwarmSpec, peers []Peer) map[rarityKey]int {
 			}
 			for ci := 0; ci < len(bm)*8; ci++ {
 				if bm[ci/8]&(1<<(uint(ci)%8)) != 0 {
-					rarity[rarityKey{int64(fi), int64(ci)}]++
+					k := rarityKey{int64(fi), int64(ci)}
+					all[k]++
+					if !p.IsSeed {
+						mesh[k]++
+					}
 				}
 			}
 		}
 	}
-	return rarity
+	return all, mesh
 }
 
 func orderRarestFirst(tasks []chunkTask, spec *SwarmSpec, peers []Peer) []chunkTask {
